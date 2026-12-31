@@ -1,0 +1,59 @@
+# Verifie chaque jour que le lien de telechargement de l'APK (page /app) repond
+# toujours. Les artefacts EAS (plan gratuit) expirent au bout de ~2 semaines :
+# sans cette alerte, le lien se casse silencieusement et personne ne le sait.
+name: Verifier le lien APK
+
+on:
+  schedule:
+    - cron: '0 9 * * *'
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+jobs:
+  verifier:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Verifier que l'APK se telecharge
+        id: check
+        run: |
+          page=$(curl -fsS --max-time 60 https://linkci.onrender.com/app || echo "")
+          apk_url=$(echo "$page" | grep -oE 'https://expo\.dev/artifacts/eas/[A-Za-z0-9_-]+\.apk' | head -1)
+          if [ -z "$apk_url" ]; then
+            echo "Impossible de trouver le lien APK sur la page /app"
+            echo "casse=oui" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          code=$(curl -s -o /dev/null -w '%{http_code}' -L --max-time 60 "$apk_url")
+          echo "Lien verifie : $apk_url -> $code"
+          if [ "$code" = "200" ]; then
+            echo "casse=non" >> "$GITHUB_OUTPUT"
+          else
+            echo "casse=oui" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Ouvrir une alerte si le lien est casse
+        if: steps.check.outputs.casse == 'oui'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh label create "apk-casse" --repo "$GITHUB_REPOSITORY" --color d73a4a --description "Le lien de telechargement de l'APK ne fonctionne plus" --force
+          deja_ouverte=$(gh issue list --repo "$GITHUB_REPOSITORY" --label "apk-casse" --state open --json number --jq 'length')
+          if [ "$deja_ouverte" = "0" ]; then
+            gh issue create --repo "$GITHUB_REPOSITORY" \
+              --title "Le lien de telechargement de l'APK est casse" \
+              --label "apk-casse" \
+              --body "La page https://linkci.onrender.com/app ne sert plus un APK valide (lien mort ou introuvable). Il faut reconstruire l'app (eas build --platform android --profile preview) et remettre APK_URL a jour sur Render avec le nouveau lien."
+          fi
+
+      - name: Fermer l'alerte si tout est revenu normal
+        if: steps.check.outputs.casse == 'non'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ouvertes=$(gh issue list --repo "$GITHUB_REPOSITORY" --label "apk-casse" --state open --json number --jq '.[].number')
+          for n in $ouvertes; do
+            gh issue close "$n" --repo "$GITHUB_REPOSITORY" --comment "Le lien APK repond de nouveau normalement."
+          done
